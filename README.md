@@ -18,13 +18,19 @@ This repository provides:
 
 ## Prerequisites
 
-1. **Docker Desktop**:
-   - Ensure Docker Desktop is installed and running.
-   - Enable Kubernetes in **Settings > Kubernetes > Enable Kubernetes**.
-2. **Java 17+**:
-   - JDK 17 or higher installed (`java -version`).
+1. **Docker and a local Kubernetes cluster**:
+   - On Linux with Docker Engine, create a kind cluster: `kind create cluster --name kind`.
+   - With Docker Desktop, enable Kubernetes in **Settings > Kubernetes > Enable Kubernetes**.
+   - Verify the cluster: `kubectl wait --for=condition=Ready nodes --all --timeout=90s`.
+2. **Java JDK 17+**:
+   - A full JDK is required; verify both `java -version` and `javac -version`.
+   - On Ubuntu, install it with `sudo apt install openjdk-21-jdk-headless`.
 3. **Command-Line Tools**:
-   - `docker`, `docker compose`, `kubectl`.
+   - `docker`, `docker compose`, `kubectl`, and `kind` when using a kind cluster.
+4. **Sibling repositories**:
+   - Clone `job-orchestrator` and `batch-workload` alongside `platform-infra` in the same parent directory.
+
+Allow several gigabytes of free disk space for Maven dependencies and Docker builds.
 
 ---
 
@@ -61,6 +67,10 @@ The walking skeleton script (`scripts/demo-walking-skeleton.sh`) executes the co
 # Fast re-runs skipping rebuilds:
 ./scripts/demo-walking-skeleton.sh --skip-build
 ```
+
+The demo reuses an already running Compose project from this repository's Compose file. Set `COMPOSE_PROJECT_NAME` explicitly to select a project yourself.
+
+For kind clusters, the demo loads `batch-workload:local` into the cluster and uses the node's Docker gateway to reach host services when `host.docker.internal` is unavailable. Set `WORKLOAD_S3_ENDPOINT` and `WORKLOAD_JDBC_URL` to override the addresses used by workload pods.
 
 ---
 
