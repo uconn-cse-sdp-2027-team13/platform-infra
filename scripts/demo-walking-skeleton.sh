@@ -73,8 +73,12 @@ S3_ACCESS_KEY="${S3_ACCESS_KEY:-local-rustfs}"
 S3_SECRET_KEY="${S3_SECRET_KEY:-local-rustfs-password}"
 S3_REGION="${S3_REGION:-us-east-1}"
 
-WORKLOAD_S3_ENDPOINT="${WORKLOAD_S3_ENDPOINT:-http://host.docker.internal:9000}"
-WORKLOAD_JDBC_URL="${WORKLOAD_JDBC_URL:-jdbc:mysql://host.docker.internal:3306/app?rewriteBatchedStatements=true}"
+JAVA_CMD=java
+JAVAC_CMD=javac
+if [ -n "${JAVA_HOME:-}" ]; then
+    JAVA_CMD="$JAVA_HOME/bin/java"
+    JAVAC_CMD="$JAVA_HOME/bin/javac"
+fi
 
 usage() {
     cat <<EOF
@@ -153,9 +157,8 @@ trap cleanup EXIT INT TERM
 header "Step 1: Pre-Flight Verification"
 
 mkdir -p "$LOG_DIR"
-mkdir -p "${DATA_HOST_PATH:-$HOME/job-data}"
 
-for cmd in docker kubectl java; do
+for cmd in docker kubectl "$JAVA_CMD"; do
     if ! command -v "$cmd" &>/dev/null; then
         error "Required command '$cmd' is not installed or not in PATH."
         exit 1
@@ -170,21 +173,75 @@ fi
 success "Docker daemon is running."
 
 info "Checking Kubernetes cluster connectivity..."
-if ! kubectl cluster-info >/dev/null 2>&1; then
+if ! kubectl cluster-info --request-timeout=10s; then
     error "Kubernetes cluster is unreachable. Please ensure Kubernetes is enabled in Docker Desktop (or local cluster is active)."
     exit 1
 fi
-success "Kubernetes cluster is reachable: $(kubectl config current-context)"
+K8S_CONTEXT=$(kubectl config current-context)
+success "Kubernetes cluster is reachable: $K8S_CONTEXT"
+kubectl wait --for=condition=Ready nodes --all --timeout=90s
+
+KIND_CLUSTER_NAME=""
+WORKLOAD_HOST=host.docker.internal
+if [[ "$K8S_CONTEXT" == kind-* ]]; then
+    if ! command -v kind >/dev/null; then
+        error "The current context is kind, but the kind command is not installed."
+        exit 1
+    fi
+    KIND_CLUSTER_NAME="${K8S_CONTEXT#kind-}"
+    KIND_NODE=$(kind get nodes --name "$KIND_CLUSTER_NAME" | head -n 1)
+    if [ -z "$KIND_NODE" ]; then
+        error "No nodes found for kind cluster '$KIND_CLUSTER_NAME'."
+        exit 1
+    fi
+    if ! docker exec "$KIND_NODE" getent ahostsv4 host.docker.internal >/dev/null 2>&1; then
+        WORKLOAD_HOST=$(docker exec "$KIND_NODE" ip -4 route show default | awk '{print $3; exit}')
+        if [ -z "$WORKLOAD_HOST" ]; then
+            error "Could not determine the host address reachable from kind."
+            exit 1
+        fi
+    fi
+fi
+WORKLOAD_S3_ENDPOINT="${WORKLOAD_S3_ENDPOINT:-http://${WORKLOAD_HOST}:9000}"
+WORKLOAD_JDBC_URL="${WORKLOAD_JDBC_URL:-jdbc:mysql://${WORKLOAD_HOST}:${DB_PORT}/${DB_NAME}?rewriteBatchedStatements=true}"
 
 info "Checking Java environment..."
-JAVA_VER=$(java -version 2>&1 | head -n 1)
+JAVA_VER=$("$JAVA_CMD" -version 2>&1)
 info "Using Java: $JAVA_VER"
+if [ "$SKIP_BUILD" = false ]; then
+    if ! command -v "$JAVAC_CMD" >/dev/null; then
+        error "A full JDK 17+ is required to build the applications. Install a JDK and check JAVA_HOME (Ubuntu: sudo apt install openjdk-21-jdk-headless)."
+        exit 1
+    fi
+    JAVA_CHECK_DIR=$(mktemp -d "$LOG_DIR/java-check.XXXXXX")
+    printf 'class DemoJavaCheck {}\n' > "$JAVA_CHECK_DIR/DemoJavaCheck.java"
+    if ! "$JAVAC_CMD" --release 17 -d "$JAVA_CHECK_DIR" "$JAVA_CHECK_DIR/DemoJavaCheck.java"; then
+        rm -rf "$JAVA_CHECK_DIR"
+        error "The selected JDK cannot compile for Java 17. Check JAVA_HOME and install the full JDK, including lib/ct.sym."
+        exit 1
+    fi
+    rm -rf "$JAVA_CHECK_DIR"
+    success "JDK can compile for Java 17."
+fi
 
 # ------------------------------------------------------------------------------
 # 2. Backing Infrastructure Readiness
 # ------------------------------------------------------------------------------
 header "Step 2: Starting Backing Services (MySQL, Redis, RustFS)"
 
+if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
+    EXISTING_PROJECT=$(docker ps \
+        --filter "label=com.docker.compose.project.config_files=$COMPOSE_FILE" \
+        --format '{{.Label "com.docker.compose.project"}}' | sort -u)
+    if [[ "$EXISTING_PROJECT" == *$'\n'* ]]; then
+        error "Multiple Compose projects use $COMPOSE_FILE. Set COMPOSE_PROJECT_NAME to the project to reuse."
+        exit 1
+    fi
+    if [ -n "$EXISTING_PROJECT" ]; then
+        export COMPOSE_PROJECT_NAME="$EXISTING_PROJECT"
+        info "Reusing running Compose project: $COMPOSE_PROJECT_NAME"
+    fi
+fi
 info "Starting docker compose stack in $REPO_ROOT..."
 docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" up --detach
 
@@ -235,18 +292,26 @@ if [ "$SKIP_BUILD" = true ]; then
     info "Skipping build steps (--skip-build specified)."
 else
     info "Building batch workload (batch-workload:local)..."
-    (
-        cd "$WORKLOAD_DIR"
-        ./mvnw -B clean package -DskipTests
+    if ! (
+        cd "$WORKLOAD_DIR" &&
+        ./mvnw -B clean package -DskipTests &&
         docker build -t batch-workload:local .
-    ) > "$LOG_DIR/build-workload.log" 2>&1
+    ) > "$LOG_DIR/build-workload.log" 2>&1; then
+        error "Workload build failed. Last lines of $LOG_DIR/build-workload.log:"
+        tail -n 60 "$LOG_DIR/build-workload.log" >&2
+        exit 1
+    fi
     success "Workload container built: batch-workload:local"
 
     info "Building job orchestrator fat JARs (consumer, producer, status-tracker)..."
-    (
-        cd "$ORCH_DIR"
+    if ! (
+        cd "$ORCH_DIR" &&
         ./mvnw -B clean package -DskipTests
-    ) > "$LOG_DIR/build-orchestrator.log" 2>&1
+    ) > "$LOG_DIR/build-orchestrator.log" 2>&1; then
+        error "Orchestrator build failed. Last lines of $LOG_DIR/build-orchestrator.log:"
+        tail -n 60 "$LOG_DIR/build-orchestrator.log" >&2
+        exit 1
+    fi
     success "Job orchestrator modules packaged."
 fi
 
@@ -260,6 +325,12 @@ for jar in "$ORCH_DIR/consumer/target/consumer.jar" \
     fi
 done
 
+if [ -n "$KIND_CLUSTER_NAME" ]; then
+    info "Loading batch-workload:local into kind cluster '$KIND_CLUSTER_NAME'..."
+    kind load docker-image batch-workload:local --name "$KIND_CLUSTER_NAME"
+fi
+info "Workload S3 endpoint: $WORKLOAD_S3_ENDPOINT"
+
 # ------------------------------------------------------------------------------
 # 4. Activate Background Services (Status Tracker & Consumer)
 # ------------------------------------------------------------------------------
@@ -270,7 +341,7 @@ JDBC_URL="$JDBC_URL" \
 DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
 K8S_NAMESPACE="$K8S_NAMESPACE" \
-java -jar "$ORCH_DIR/status-tracker/target/status-tracker.jar" > "$LOG_DIR/status-tracker.log" 2>&1 &
+"$JAVA_CMD" -jar "$ORCH_DIR/status-tracker/target/status-tracker.jar" > "$LOG_DIR/status-tracker.log" 2>&1 &
 TRACKER_PID=$!
 info "Status tracker started (PID $TRACKER_PID)."
 
@@ -279,6 +350,7 @@ JDBC_URL="$JDBC_URL" \
 DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
 REDIS_HOST="$REDIS_HOST" \
+REDIS_PORT="$REDIS_PORT" \
 WORKLOAD_JDBC_URL="$WORKLOAD_JDBC_URL" \
 WORKLOAD_S3_ENDPOINT="$WORKLOAD_S3_ENDPOINT" \
 S3_ENDPOINT="$S3_ENDPOINT" \
@@ -287,17 +359,19 @@ S3_ACCESS_KEY="$S3_ACCESS_KEY" \
 S3_SECRET_KEY="$S3_SECRET_KEY" \
 S3_REGION="$S3_REGION" \
 K8S_NAMESPACE="$K8S_NAMESPACE" \
-java -jar "$ORCH_DIR/consumer/target/consumer.jar" > "$LOG_DIR/consumer.log" 2>&1 &
+"$JAVA_CMD" -jar "$ORCH_DIR/consumer/target/consumer.jar" > "$LOG_DIR/consumer.log" 2>&1 &
 CONSUMER_PID=$!
 info "Consumer service started (PID $CONSUMER_PID)."
 
 sleep 2
 if ! kill -0 "$TRACKER_PID" 2>/dev/null; then
     error "Status tracker died unexpectedly. Check $LOG_DIR/status-tracker.log"
+    tail -n 60 "$LOG_DIR/status-tracker.log" >&2
     exit 1
 fi
 if ! kill -0 "$CONSUMER_PID" 2>/dev/null; then
     error "Consumer service died unexpectedly. Check $LOG_DIR/consumer.log"
+    tail -n 60 "$LOG_DIR/consumer.log" >&2
     exit 1
 fi
 success "Both orchestrator services running."
@@ -308,10 +382,11 @@ success "Both orchestrator services running."
 header "Step 5: Generating Synthetic Job via Producer"
 
 info "Executing producer in one-shot mode (RECORD_COUNT=${RECORD_COUNT})..."
-JDBC_URL="$JDBC_URL" \
+if ! JDBC_URL="$JDBC_URL" \
 DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
 REDIS_HOST="$REDIS_HOST" \
+REDIS_PORT="$REDIS_PORT" \
 S3_ENDPOINT="$S3_ENDPOINT" \
 S3_BUCKET="$S3_BUCKET" \
 S3_ACCESS_KEY="$S3_ACCESS_KEY" \
@@ -319,7 +394,11 @@ S3_SECRET_KEY="$S3_SECRET_KEY" \
 S3_REGION="$S3_REGION" \
 ONE_SHOT="true" \
 RECORD_COUNT="$RECORD_COUNT" \
-java -jar "$ORCH_DIR/producer/target/producer.jar" > "$LOG_DIR/producer.log" 2>&1
+"$JAVA_CMD" -jar "$ORCH_DIR/producer/target/producer.jar" > "$LOG_DIR/producer.log" 2>&1; then
+    error "Producer failed. Last lines of $LOG_DIR/producer.log:"
+    tail -n 60 "$LOG_DIR/producer.log" >&2
+    exit 1
+fi
 
 JOB_ID=$(grep -oE "jobId=[a-f0-9\-]+" "$LOG_DIR/producer.log" | head -n 1 | cut -d'=' -f2 || true)
 if [ -z "$JOB_ID" ]; then
@@ -371,7 +450,7 @@ done
 if [ "$CURRENT_STATE" != "SUCCEEDED" ]; then
     error "Walking skeleton demonstration did not reach SUCCEEDED."
     info "Kubernetes Pod status:"
-    kubectl get pods -n "$K8S_NAMESPACE" -l "app.kubernetes.io/managed-by=job-orchestrator" || true
+    kubectl get pods -n "$K8S_NAMESPACE" -l "job_id=$JOB_ID" || true
     exit 1
 fi
 
@@ -406,6 +485,10 @@ if [ "$RECORDS_INSERTED" -ne "$RECORD_COUNT" ]; then
     exit 1
 fi
 
+if [ "$POD_EVENTS_COUNT" -eq 0 ]; then
+    error "No pod lifecycle events were recorded for job $JOB_ID."
+    exit 1
+fi
 success "All database assertions passed exactly ($TOTAL_PAYMENTS rows inserted and verified)!"
 
 header "Walking Skeleton Demonstration Completed Successfully!"
