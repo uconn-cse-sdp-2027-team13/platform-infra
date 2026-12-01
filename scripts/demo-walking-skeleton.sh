@@ -340,6 +340,8 @@ info "Starting status tracker in background..."
 JDBC_URL="$JDBC_URL" \
 DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
+REDIS_HOST="$REDIS_HOST" \
+REDIS_PORT="$REDIS_PORT" \
 K8S_NAMESPACE="$K8S_NAMESPACE" \
 "$JAVA_CMD" -jar "$ORCH_DIR/status-tracker/target/status-tracker.jar" > "$LOG_DIR/status-tracker.log" 2>&1 &
 TRACKER_PID=$!
