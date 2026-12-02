@@ -271,16 +271,41 @@ done
 success "Redis is healthy and ready."
 
 info "Verifying database schema in MySQL '${DB_NAME}'..."
-TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+APPLIED_MIGRATIONS=0
+JOB_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
     mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job';" 2>/dev/null || echo "0")
 
-if [ "$TABLE_COUNT" -eq 0 ]; then
-    info "Applying V1__initial_schema.sql migrations..."
+if [ "$JOB_TABLE_COUNT" -eq 0 ]; then
+    info "Applying V1__initial_schema.sql migration..."
     docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
         mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V1__initial_schema.sql"
-    success "Schema migration applied successfully."
+    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
+fi
+
+OUTBOX_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job_submission_outbox';" 2>/dev/null || echo "0")
+
+if [ "$OUTBOX_TABLE_COUNT" -eq 0 ]; then
+    info "Applying V2__job_submission_outbox.sql migration..."
+    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V2__job_submission_outbox.sql"
+    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
+fi
+
+RETRY_AT_COL_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='${DB_NAME}' AND table_name='job' AND column_name='retry_at';" 2>/dev/null || echo "0")
+
+if [ "$RETRY_AT_COL_COUNT" -eq 0 ]; then
+    info "Applying V3__add_retry_at.sql migration..."
+    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V3__add_retry_at.sql"
+    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
+fi
+
+if [ "$APPLIED_MIGRATIONS" -gt 0 ]; then
+    success "Applied $APPLIED_MIGRATIONS pending schema migration(s)."
 else
-    success "Database schema is already initialized."
+    success "Database schema is up to date."
 fi
 
 # ------------------------------------------------------------------------------
