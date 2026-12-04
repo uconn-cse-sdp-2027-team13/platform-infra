@@ -66,6 +66,7 @@ JDBC_URL="jdbc:mysql://${DB_HOST}:${DB_PORT}/${DB_NAME}"
 
 REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
 REDIS_PORT="${REDIS_PORT:-6379}"
+REDIS_DLQ_STREAM="${REDIS_DLQ_STREAM:-jobs:dlq}"
 
 S3_ENDPOINT="${S3_ENDPOINT:-http://127.0.0.1:9000}"
 S3_BUCKET="${S3_BUCKET:-job-files}"
@@ -302,6 +303,16 @@ if [ "$RETRY_AT_COL_COUNT" -eq 0 ]; then
     APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
 fi
 
+DLQ_OUTBOX_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job_dead_letter_outbox';" 2>/dev/null || echo "0")
+
+if [ "$DLQ_OUTBOX_TABLE_COUNT" -eq 0 ]; then
+    info "Applying V4__job_dead_letter_outbox.sql migration..."
+    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
+        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V4__job_dead_letter_outbox.sql"
+    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
+fi
+
 if [ "$APPLIED_MIGRATIONS" -gt 0 ]; then
     success "Applied $APPLIED_MIGRATIONS pending schema migration(s)."
 else
@@ -367,6 +378,7 @@ DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
 REDIS_HOST="$REDIS_HOST" \
 REDIS_PORT="$REDIS_PORT" \
+REDIS_DLQ_STREAM="$REDIS_DLQ_STREAM" \
 K8S_NAMESPACE="$K8S_NAMESPACE" \
 "$JAVA_CMD" -jar "$ORCH_DIR/status-tracker/target/status-tracker.jar" > "$LOG_DIR/status-tracker.log" 2>&1 &
 TRACKER_PID=$!
@@ -378,6 +390,7 @@ DB_USER="$DB_USER" \
 DB_PASSWORD="$DB_PASSWORD" \
 REDIS_HOST="$REDIS_HOST" \
 REDIS_PORT="$REDIS_PORT" \
+REDIS_DLQ_STREAM="$REDIS_DLQ_STREAM" \
 WORKLOAD_JDBC_URL="$WORKLOAD_JDBC_URL" \
 WORKLOAD_S3_ENDPOINT="$WORKLOAD_S3_ENDPOINT" \
 S3_ENDPOINT="$S3_ENDPOINT" \
