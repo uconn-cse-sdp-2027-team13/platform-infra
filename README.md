@@ -10,7 +10,7 @@ This repository provides:
   - **Redis 7**: Stream broker for job scheduling and consumer groups (`6379`).
   - **RustFS**: High-performance S3-compatible object storage for CSV inputs and reports (`9000` API, `9001` Web Console).
 - **Database Migrations** (`migrations/`):
-  - Flyway-style SQL schema migrations (`V1__initial_schema.sql`), auto-mounted into `/docker-entrypoint-initdb.d`.
+  - Flyway-style SQL schema migrations (`V1__initial_schema.sql` through `V4__job_dead_letter_outbox.sql`), auto-mounted into `/docker-entrypoint-initdb.d`. `scripts/demo-walking-skeleton.sh` applies any that an existing database is missing.
 - **Demonstration Automation** (`scripts/demo-walking-skeleton.sh`):
   - Automated single-command walking skeleton test validating the full end-to-end pipeline across `job-orchestrator`, `batch-workload`, and Kubernetes.
 
