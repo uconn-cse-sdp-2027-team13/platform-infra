@@ -10,7 +10,7 @@ This repository provides:
   - **Redis 7**: Stream broker for job scheduling and consumer groups (`6379`).
   - **RustFS**: High-performance S3-compatible object storage for CSV inputs and reports (`9000` API, `9001` Web Console).
 - **Database Migrations** (`migrations/`):
-  - Flyway-style SQL schema migrations (`V1__initial_schema.sql` through `V4__job_dead_letter_outbox.sql`), auto-mounted into `/docker-entrypoint-initdb.d`. `scripts/demo-walking-skeleton.sh` applies any that an existing database is missing.
+  - Flyway-style SQL schema migrations (`V1__initial_schema.sql` through `V5__workload_resource_metrics.sql`), auto-mounted into `/docker-entrypoint-initdb.d`. Both demo launchers apply migrations that an existing database is missing.
 - **Demonstration Automation** (`scripts/demo-walking-skeleton.sh`):
   - Automated end-to-end walking skeleton test and an interactive tmux dashboard for live demos.
 
@@ -72,7 +72,32 @@ The demo reuses an already running Compose project from this repository's Compos
 
 For kind clusters, the demo loads `batch-workload:local` into the cluster and uses the node's Docker gateway to reach host services when `host.docker.internal` is unavailable. Set `WORKLOAD_S3_ENDPOINT` and `WORKLOAD_JDBC_URL` to override the addresses used by workload pods.
 
-### 3. Run the Interactive Demo
+### 3. Verify flat memory usage (design document §13.1, M4)
+
+Run against an idle local cluster with Metrics Server available. The tracker identity needs
+`list` permission on `pods` in the `metrics.k8s.io` API group for the workload namespace.
+`WORKLOAD_METRICS_INTERVAL_SECONDS` controls how often the tracker polls and defaults to 5 seconds.
+The actual sampling resolution depends on Metrics Server. See the [Metrics Server setup](https://github.com/kubernetes-sigs/metrics-server#requirements).
+
+```bash
+WORKLOAD_CPU_LIMIT=500m WORKLOAD_METRICS_INTERVAL_SECONDS=2 \
+  WORKLOAD_JAVA_TOOL_OPTIONS="-Xms96m -Xmx96m -XX:+AlwaysPreTouch" \
+  ./scripts/demo-walking-skeleton.sh \
+  --records 500000 --compare-records 2000000 --timeout 900
+```
+
+The demo verifies loaded row counts and requires at least two CPU and memory samples per run.
+The example holds the workload JVM's heap size constant across the comparison.
+It checks both sampled peaks against their pod memory limits and divides the absolute peak difference
+by the smaller CSV's peak. M4 passes when the result is strictly below 10%.
+The demo reports memory in decimal MB and exports the raw samples to
+`target/demo-logs/pod-resource-samples-<job-id>.tsv`.
+
+MySQL keeps CPU nanocores and memory working-set bytes in `pod_resource_sample`. Each completed
+attempt has `peak_memory_bytes` and `execution_duration_ms` when the underlying measurements exist.
+Short jobs may finish between Metrics Server scrapes and have a null peak.
+
+### 4. Run the Interactive Demo
 
 Install `tmux`, `curl`, and `jq` in addition to the prerequisites above. Use a
 `job-orchestrator` checkout with API-1, RESIL-1, and OBS-1 merged. With Docker

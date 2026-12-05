@@ -161,6 +161,8 @@ migrate_demo_database() {
         "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='job' AND column_name='retry_at'"
     apply_demo_migration V4__job_dead_letter_outbox.sql \
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='job_dead_letter_outbox'"
+    apply_demo_migration V5__workload_resource_metrics.sql \
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='job_attempt' AND column_name='execution_duration_ms'"
     success "Database schema is up to date."
 }
 
