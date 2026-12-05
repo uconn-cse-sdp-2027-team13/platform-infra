@@ -12,7 +12,7 @@ This repository provides:
 - **Database Migrations** (`migrations/`):
   - Flyway-style SQL schema migrations (`V1__initial_schema.sql` through `V4__job_dead_letter_outbox.sql`), auto-mounted into `/docker-entrypoint-initdb.d`. `scripts/demo-walking-skeleton.sh` applies any that an existing database is missing.
 - **Demonstration Automation** (`scripts/demo-walking-skeleton.sh`):
-  - Automated single-command walking skeleton test validating the full end-to-end pipeline across `job-orchestrator`, `batch-workload`, and Kubernetes.
+  - Automated end-to-end walking skeleton test and an interactive tmux dashboard for live demos.
 
 ---
 
@@ -71,6 +71,46 @@ The walking skeleton script (`scripts/demo-walking-skeleton.sh`) executes the co
 The demo reuses an already running Compose project from this repository's Compose file. Set `COMPOSE_PROJECT_NAME` explicitly to select a project yourself.
 
 For kind clusters, the demo loads `batch-workload:local` into the cluster and uses the node's Docker gateway to reach host services when `host.docker.internal` is unavailable. Set `WORKLOAD_S3_ENDPOINT` and `WORKLOAD_JDBC_URL` to override the addresses used by workload pods.
+
+### 3. Run the Interactive Demo
+
+Install `tmux`, `curl`, and `jq` in addition to the prerequisites above. Use a
+`job-orchestrator` checkout with API-1, RESIL-1, and OBS-1 merged. With Docker
+running and your local Kubernetes context selected, run:
+
+```bash
+./scripts/demo-interactive.sh
+```
+
+The launcher builds the apps, starts MySQL, Redis, and RustFS, and opens live
+panes for the consumer and scheduler, Kubernetes pods, status tracker, HTTP
+API, telemetry, and demo controls. The control prompt opens selected. Enter
+`1k` or `10k` to generate and submit a synthetic CSV through the API. Use
+`status`, `attempts`, and `events` to inspect your last submission, or give
+one of those commands a job ID. The telemetry pane shows Redis backlog,
+MySQL job counts and file progress, and used dispatch slots.
+
+To demonstrate retry, enter `kill` while the submitted job's pod is running.
+Use the 10k-row job for a longer window, then watch for a new pod and check
+`attempts`. Use `Ctrl-b` and an arrow key to move between panes, `Ctrl-b z`
+to zoom a pane, and `Ctrl-b d` to detach. `--skip-build` reuses existing
+JARs and the workload image. `--detach` starts the session and prints the
+attach command for use from a separate terminal.
+
+From another terminal, run:
+
+```bash
+./scripts/demo-down.sh
+```
+
+Teardown stops the demo's Java services and tmux session, deletes the
+scheduler's batch Jobs in the launch namespace, and stops the Compose
+services. The demo reuses this checkout's running Compose services when
+available. Compose volumes retain MySQL history, Redis data, and CSV objects.
+The default namespace is `orchestrator-demo`, and the API listens on
+`127.0.0.1:8080`. Set `K8S_NAMESPACE` or `API_PORT` before launch to override
+these defaults. Use a namespace dedicated to the demo because teardown
+deletes Jobs with the scheduler's `job_id` and `attempt` labels there.
 
 ---
 
