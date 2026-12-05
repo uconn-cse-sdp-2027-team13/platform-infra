@@ -41,14 +41,8 @@ header()  {
 # ------------------------------------------------------------------------------
 # Configuration & Arguments
 # ------------------------------------------------------------------------------
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-WORKSPACE_ROOT="$(cd -- "$REPO_ROOT/.." && pwd)"
-ORCH_DIR="$WORKSPACE_ROOT/job-orchestrator"
-WORKLOAD_DIR="$WORKSPACE_ROOT/batch-workload"
-COMPOSE_FILE="$REPO_ROOT/compose/docker-compose.yml"
-LOG_DIR="$REPO_ROOT/target/demo-logs"
-export PLATFORM_INFRA_MIGRATIONS_DIR="$REPO_ROOT/migrations"
+# shellcheck source=demo-common.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/demo-common.sh"
 
 # Defaults
 RECORD_COUNT=1000
@@ -75,13 +69,6 @@ S3_BUCKET="${S3_BUCKET:-job-files}"
 S3_ACCESS_KEY="${S3_ACCESS_KEY:-local-rustfs}"
 S3_SECRET_KEY="${S3_SECRET_KEY:-local-rustfs-password}"
 S3_REGION="${S3_REGION:-us-east-1}"
-
-JAVA_CMD=java
-JAVAC_CMD=javac
-if [ -n "${JAVA_HOME:-}" ]; then
-    JAVA_CMD="$JAVA_HOME/bin/java"
-    JAVAC_CMD="$JAVA_HOME/bin/javac"
-fi
 
 usage() {
     cat <<EOF
@@ -180,228 +167,25 @@ header "Step 1: Pre-Flight Verification"
 
 mkdir -p "$LOG_DIR"
 
-for cmd in docker kubectl "$JAVA_CMD"; do
-    if ! command -v "$cmd" &>/dev/null; then
-        error "Required command '$cmd' is not installed or not in PATH."
-        exit 1
-    fi
-done
-
-info "Checking Docker daemon status..."
-if ! docker info >/dev/null 2>&1; then
-    error "Docker daemon is not running. Please start Docker Desktop and ensure Kubernetes is enabled."
-    exit 1
-fi
-success "Docker daemon is running."
-
-info "Checking Kubernetes cluster connectivity..."
-if ! kubectl cluster-info --request-timeout=10s; then
-    error "Kubernetes cluster is unreachable. Please ensure Kubernetes is enabled in Docker Desktop (or local cluster is active)."
-    exit 1
-fi
+check_demo_dependencies
 K8S_CONTEXT=$(kubectl config current-context)
-success "Kubernetes cluster is reachable: $K8S_CONTEXT"
-kubectl wait --for=condition=Ready nodes --all --timeout=90s
-if [ -n "$COMPARE_RECORDS" ] && ! kubectl get --raw \
+configure_demo_cluster
+if [ -n "$COMPARE_RECORDS" ] && ! kubectl --context "$K8S_CONTEXT" get --raw \
         "/apis/metrics.k8s.io/v1beta1/namespaces/$K8S_NAMESPACE/pods" >/dev/null; then
     error "The M4 comparison requires access to the Kubernetes Pod Metrics API."
     exit 1
 fi
+check_demo_java
 
-KIND_CLUSTER_NAME=""
-WORKLOAD_HOST=host.docker.internal
-if [[ "$K8S_CONTEXT" == kind-* ]]; then
-    if ! command -v kind >/dev/null; then
-        error "The current context is kind, but the kind command is not installed."
-        exit 1
-    fi
-    KIND_CLUSTER_NAME="${K8S_CONTEXT#kind-}"
-    KIND_NODE=$(kind get nodes --name "$KIND_CLUSTER_NAME" | head -n 1)
-    if [ -z "$KIND_NODE" ]; then
-        error "No nodes found for kind cluster '$KIND_CLUSTER_NAME'."
-        exit 1
-    fi
-    if ! docker exec "$KIND_NODE" getent ahostsv4 host.docker.internal >/dev/null 2>&1; then
-        WORKLOAD_HOST=$(docker exec "$KIND_NODE" ip -4 route show default | awk '{print $3; exit}')
-        if [ -z "$WORKLOAD_HOST" ]; then
-            error "Could not determine the host address reachable from kind."
-            exit 1
-        fi
-    fi
-fi
-WORKLOAD_S3_ENDPOINT="${WORKLOAD_S3_ENDPOINT:-http://${WORKLOAD_HOST}:9000}"
-WORKLOAD_JDBC_URL="${WORKLOAD_JDBC_URL:-jdbc:mysql://${WORKLOAD_HOST}:${DB_PORT}/${DB_NAME}?rewriteBatchedStatements=true}"
-
-info "Checking Java environment..."
-JAVA_VER=$("$JAVA_CMD" -version 2>&1)
-info "Using Java: $JAVA_VER"
-if [ "$SKIP_BUILD" = false ]; then
-    if ! command -v "$JAVAC_CMD" >/dev/null; then
-        error "A full JDK 17+ is required to build the applications. Install a JDK and check JAVA_HOME (Ubuntu: sudo apt install openjdk-21-jdk-headless)."
-        exit 1
-    fi
-    JAVA_CHECK_DIR=$(mktemp -d "$LOG_DIR/java-check.XXXXXX")
-    printf 'class DemoJavaCheck {}\n' > "$JAVA_CHECK_DIR/DemoJavaCheck.java"
-    if ! "$JAVAC_CMD" --release 17 -d "$JAVA_CHECK_DIR" "$JAVA_CHECK_DIR/DemoJavaCheck.java"; then
-        rm -rf "$JAVA_CHECK_DIR"
-        error "The selected JDK cannot compile for Java 17. Check JAVA_HOME and install the full JDK, including lib/ct.sym."
-        exit 1
-    fi
-    rm -rf "$JAVA_CHECK_DIR"
-    success "JDK can compile for Java 17."
-fi
-
-# ------------------------------------------------------------------------------
-# 2. Backing Infrastructure Readiness
-# ------------------------------------------------------------------------------
 header "Step 2: Starting Backing Services (MySQL, Redis, RustFS)"
+select_demo_compose_project
+start_demo_backing
+migrate_demo_database
 
-if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
-    EXISTING_PROJECT=$(docker ps \
-        --filter "label=com.docker.compose.project.config_files=$COMPOSE_FILE" \
-        --format '{{.Label "com.docker.compose.project"}}' | sort -u)
-    if [[ "$EXISTING_PROJECT" == *$'\n'* ]]; then
-        error "Multiple Compose projects use $COMPOSE_FILE. Set COMPOSE_PROJECT_NAME to the project to reuse."
-        exit 1
-    fi
-    if [ -n "$EXISTING_PROJECT" ]; then
-        export COMPOSE_PROJECT_NAME="$EXISTING_PROJECT"
-        info "Reusing running Compose project: $COMPOSE_PROJECT_NAME"
-    fi
-fi
-info "Starting docker compose stack in $REPO_ROOT..."
-docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" up --detach
-
-info "Waiting for MySQL at ${DB_HOST}:${DB_PORT} to accept connections..."
-ATTEMPTS=0
-MAX_ATTEMPTS=30
-until docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql mysqladmin ping -h 127.0.0.1 -u "$DB_USER" -p"$DB_PASSWORD" --silent >/dev/null 2>&1; do
-    ATTEMPTS=$((ATTEMPTS + 1))
-    if [ $ATTEMPTS -ge $MAX_ATTEMPTS ]; then
-        error "Timed out waiting for MySQL to start."
-        exit 1
-    fi
-    sleep 1
-done
-success "MySQL is healthy and ready."
-
-info "Waiting for Redis at ${REDIS_HOST}:${REDIS_PORT}..."
-ATTEMPTS=0
-until docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T redis redis-cli ping 2>/dev/null | grep -q "PONG"; do
-    ATTEMPTS=$((ATTEMPTS + 1))
-    if [ $ATTEMPTS -ge $MAX_ATTEMPTS ]; then
-        error "Timed out waiting for Redis to start."
-        exit 1
-    fi
-    sleep 1
-done
-success "Redis is healthy and ready."
-
-info "Verifying database schema in MySQL '${DB_NAME}'..."
-APPLIED_MIGRATIONS=0
-JOB_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job';" 2>/dev/null || echo "0")
-
-if [ "$JOB_TABLE_COUNT" -eq 0 ]; then
-    info "Applying V1__initial_schema.sql migration..."
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V1__initial_schema.sql"
-    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
-fi
-
-OUTBOX_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job_submission_outbox';" 2>/dev/null || echo "0")
-
-if [ "$OUTBOX_TABLE_COUNT" -eq 0 ]; then
-    info "Applying V2__job_submission_outbox.sql migration..."
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V2__job_submission_outbox.sql"
-    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
-fi
-
-RETRY_AT_COL_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='${DB_NAME}' AND table_name='job' AND column_name='retry_at';" 2>/dev/null || echo "0")
-
-if [ "$RETRY_AT_COL_COUNT" -eq 0 ]; then
-    info "Applying V3__add_retry_at.sql migration..."
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V3__add_retry_at.sql"
-    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
-fi
-
-DLQ_OUTBOX_TABLE_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}' AND table_name='job_dead_letter_outbox';" 2>/dev/null || echo "0")
-
-if [ "$DLQ_OUTBOX_TABLE_COUNT" -eq 0 ]; then
-    info "Applying V4__job_dead_letter_outbox.sql migration..."
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V4__job_dead_letter_outbox.sql"
-    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
-fi
-
-RESOURCE_SUMMARY_COLUMN_COUNT=$(docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-    mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='${DB_NAME}' AND table_name='job_attempt' AND column_name='execution_duration_ms';")
-
-if [ "$RESOURCE_SUMMARY_COLUMN_COUNT" -eq 0 ]; then
-    info "Applying V5__workload_resource_metrics.sql migration..."
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" < "$REPO_ROOT/migrations/V5__workload_resource_metrics.sql"
-    APPLIED_MIGRATIONS=$((APPLIED_MIGRATIONS + 1))
-fi
-
-if [ "$APPLIED_MIGRATIONS" -gt 0 ]; then
-    success "Applied $APPLIED_MIGRATIONS pending schema migration(s)."
-else
-    success "Database schema is up to date."
-fi
-
-# ------------------------------------------------------------------------------
-# 3. Build Artifacts
-# ------------------------------------------------------------------------------
 header "Step 3: Building Applications & Container Images"
-
-if [ "$SKIP_BUILD" = true ]; then
-    info "Skipping build steps (--skip-build specified)."
-else
-    info "Building batch workload (batch-workload:local)..."
-    if ! (
-        cd "$WORKLOAD_DIR" &&
-        ./mvnw -B clean package -DskipTests &&
-        docker build -t batch-workload:local .
-    ) > "$LOG_DIR/build-workload.log" 2>&1; then
-        error "Workload build failed. Last lines of $LOG_DIR/build-workload.log:"
-        tail -n 60 "$LOG_DIR/build-workload.log" >&2
-        exit 1
-    fi
-    success "Workload container built: batch-workload:local"
-
-    info "Building job orchestrator fat JARs (consumer, producer, status-tracker)..."
-    if ! (
-        cd "$ORCH_DIR" &&
-        ./mvnw -B clean package -DskipTests
-    ) > "$LOG_DIR/build-orchestrator.log" 2>&1; then
-        error "Orchestrator build failed. Last lines of $LOG_DIR/build-orchestrator.log:"
-        tail -n 60 "$LOG_DIR/build-orchestrator.log" >&2
-        exit 1
-    fi
-    success "Job orchestrator modules packaged."
-fi
-
-# Verify JAR files exist
-for jar in "$ORCH_DIR/consumer/target/consumer.jar" \
-           "$ORCH_DIR/producer/target/producer.jar" \
-           "$ORCH_DIR/status-tracker/target/status-tracker.jar"; do
-    if [ ! -f "$jar" ]; then
-        error "Required JAR not found: $jar. Run without --skip-build."
-        exit 1
-    fi
-done
-
-if [ -n "$KIND_CLUSTER_NAME" ]; then
-    info "Loading batch-workload:local into kind cluster '$KIND_CLUSTER_NAME'..."
-    kind load docker-image batch-workload:local --name "$KIND_CLUSTER_NAME"
-fi
-info "Workload S3 endpoint: $WORKLOAD_S3_ENDPOINT"
+build_demo_artifacts
+check_demo_jars consumer producer status-tracker
+load_demo_image
 
 # ------------------------------------------------------------------------------
 # 4. Activate Background Services (Status Tracker & Consumer)
@@ -453,8 +237,7 @@ fi
 success "Both orchestrator services running."
 
 mysql_query() {
-    docker compose --project-directory "$REPO_ROOT" --file "$COMPOSE_FILE" exec -T mysql \
-        mysql -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -NBe "$1"
+    demo_mysql -NBe "$1"
 }
 
 record_memory_benchmark() {
