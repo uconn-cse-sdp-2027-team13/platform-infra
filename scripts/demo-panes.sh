@@ -42,6 +42,7 @@ show_commands() {
     cat <<'MENU'
 1k                 Submit 1,000 synthetic rows
 10k                Submit 10,000 synthetic rows
+1m                 Submit 1,000,000 synthetic rows
 jobs               List recent jobs
 status [job-id]    Show state and file progress
 attempts [job-id]  Show attempt history
@@ -87,6 +88,7 @@ control_pane() {
         case "$action" in
             1k) submit_job 1000 || true ;;
             10k) submit_job 10000 || true ;;
+            1m) submit_job 1000000 || true ;;
             jobs) api_request 'jobs?size=10' | jq -r '.jobs[] | [.jobId, .state, .fileName] | @tsv' || true ;;
             stats) api_request stats | jq . || true ;;
             help) show_commands ;;
