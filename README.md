@@ -137,6 +137,45 @@ The default namespace is `orchestrator-demo`, and the API listens on
 these defaults. Use a namespace dedicated to the demo because teardown
 deletes Jobs with the scheduler's `job_id` and `attempt` labels there.
 
+### 5. Run the TEST-1 E2E Suite
+
+Enable Kubernetes in Docker Desktop and select the `docker-desktop` context. The suite also
+supports a local `kind-*` context. Start with an idle cluster and Metrics Server available.
+The tracker must be able to list `pods` in `metrics.k8s.io`. [Metrics Server setup](https://github.com/kubernetes-sigs/metrics-server#requirements)
+
+Install Python 3.8+, `jq`, and `curl` 7.75+ in addition to the local stack prerequisites.
+The sibling checkouts need API-1, RESIL-1, RESIL-2, WORK-5, and the workload resource metrics changes.
+
+```bash
+./scripts/test-e2e-suite.sh
+# Reuse built JARs and the local workload image
+./scripts/test-e2e-suite.sh --skip-build
+```
+
+The suite starts or reuses Compose and launches its own API, consumer, and tracker. Each run uses
+an isolated Kubernetes namespace, MySQL schema and account, RustFS bucket, and Redis streams
+whose names start with `jobs:stream:` and `jobs:dlq:`. The suite deletes those test resources when
+it exits and leaves Compose running for subsequent runs.
+
+- **M1, M2, M7** verify FIFO start order from MySQL attempt history with one slot, then enqueue
+  six 100,000-row jobs with two slots. The Kubernetes watch counts pending and running workload
+  pods. The suite compares every loaded field against the CSV fixture and checks for duplicates.
+- **M3, M5** measure idle enqueue-to-start p95 against 30 seconds and compare API state with
+  pod state within 10 seconds.
+- **M4** checks sampled peaks and the 512 MiB limit during the concurrent run, then compares the
+  peaks for 500,000 and 2,000,000 rows. Both comparison runs use the same 200 millicore CPU
+  limit to give Metrics Server time to collect at least two samples. Their peaks must differ
+  by less than 10%.
+- **M6, M8, DLQ** delete a pod after its first committed batch, verify a janitor retry resumes
+  from the saved checkpoint, restart the tracker after pods finish during its outage, and check
+  one-time quarantine of an invalid CSV and a malformed Redis message.
+
+Allow several minutes for the load and failure scenarios, plus build time on a clean checkout.
+Leave disk space for the generated CSVs and several million MySQL records until the run ends.
+The suite prints a pass/fail/skip summary and exits nonzero if a scenario fails. Each run saves
+`summary.txt`, the pod watch, MySQL attempts and memory samples, Redis entries, and service logs in
+`target/e2e/run.*` for DEMO-1 evidence.
+
 ---
 
 ## Service Endpoints & Configuration
