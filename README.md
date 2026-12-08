@@ -129,9 +129,10 @@ From another terminal, run:
 ```
 
 Teardown stops the demo's Java services and tmux session, deletes the
-scheduler's batch Jobs in the launch namespace, and stops the Compose
-services. The demo reuses this checkout's running Compose services when
-available. Compose volumes retain MySQL history, Redis data, and CSV objects.
+scheduler's batch Jobs in the launch namespace, and removes the Compose
+services and volumes so each new demo starts with clean MySQL history,
+Redis queues, and object storage. The demo reuses this checkout's running
+Compose services when available.
 The default namespace is `orchestrator-demo`, and the API listens on
 `127.0.0.1:8080`. Set `K8S_NAMESPACE` or `API_PORT` before launch to override
 these defaults. Use a namespace dedicated to the demo because teardown

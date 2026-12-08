@@ -79,7 +79,7 @@ teardown_demo() {
 
     if [ -s "$DEMO_STATE/compose-project" ]; then
         project=$(cat "$DEMO_STATE/compose-project")
-        if COMPOSE_PROJECT_NAME="$project" "$SCRIPT_DIR/local-dev-down.sh"; then
+        if COMPOSE_PROJECT_NAME="$project" "$SCRIPT_DIR/local-dev-down.sh" --volumes; then
             rm -f "$DEMO_STATE/compose-project"
         else
             failed=1

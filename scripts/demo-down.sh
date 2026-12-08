@@ -6,7 +6,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/demo-session.sh"
 
 case "${1:-}" in
     -h|--help)
-        printf '%s\n' 'Usage: demo-down.sh' 'Stop the interactive demo, its workload Jobs, and its Compose services.'
+        printf '%s\n' 'Usage: demo-down.sh' 'Stop the interactive demo, its workload Jobs, and its Compose services and volumes.'
         exit 0
         ;;
     '')
